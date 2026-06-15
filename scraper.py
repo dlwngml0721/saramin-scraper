@@ -3,7 +3,9 @@
 채용 공고 회사 이메일 수집기 (사람인 + 잡코리아 + 원티드)
 - 사람인/잡코리아/원티드에서 키워드별 최근 공고 검색
 - 공고 ID 기준 중복 체크, 같은 회사 30일 쿨다운
-- 회사 공식 사이트에서 공개 이메일 수집
+- 회사명 정규화로 중복 방지 강화
+- 이메일 도메인 기준 중복 + 오매칭 방지
+- 회사 공식 사이트에서 공개 이메일 수집 (리다이렉트 추적)
 - CSV 출력 (이메일 있는 회사만)
 """
 
@@ -15,8 +17,12 @@ import csv
 import re
 import time
 import os
+import logging
+import threading
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
+
+logger = logging.getLogger("scraper")
 
 # ── 설정 ──
 KEYWORDS = [
@@ -24,7 +30,6 @@ KEYWORDS = [
     "과제비 관리", "정부지원사업 관리", "연구비 관리", "인사"
 ]
 
-# 같은 회사가 CSV에 다시 포함되려면 최소 이 기간이 지나야 함
 COMPANY_COOLDOWN_DAYS = 30
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scraper_history.db")
@@ -66,6 +71,121 @@ IGNORE_EMAIL_PREFIXES = [
 
 IGNORE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css", ".js"}
 
+FREE_EMAIL_DOMAINS = {
+    "gmail.com", "naver.com", "daum.net", "hanmail.net",
+    "nate.com", "kakao.com", "hotmail.com", "outlook.com",
+    "yahoo.com", "yahoo.co.kr", "live.com", "msn.com",
+    "icloud.com", "me.com", "mac.com",
+    "protonmail.com", "proton.me",
+}
+
+SKIP_DOMAINS = {
+    "google.com", "google.co.kr", "youtube.com",
+    "saramin.co.kr", "jobkorea.co.kr", "wanted.co.kr",
+    "incruit.com", "alba.co.kr", "catch.co.kr",
+    "naver.com", "naver.me", "navercorp.com",
+    "daum.net", "kakao.com",
+    "facebook.com", "instagram.com", "twitter.com", "x.com",
+    "linkedin.com", "blog.naver.com", "tistory.com",
+    "wikipedia.org", "namu.wiki", "namuwiki.kr",
+    "jobplanet.co.kr", "glassdoor.com",
+    "thevc.kr", "rocketpunch.com",
+    "albamon.com", "nicebizinfo.com", "moneypin.biz", "bizno.net",
+    "career.rememberapp.co.kr", "blog.kakaocdn.net",
+    "allthatcompany.com", "hiseoul.sba.kr", "teamblind.com",
+    "demoday.co.kr", "comp.wisereport.co.kr",
+    "greetinghr.com", "ninehire.site",
+    "tiktok.com", "threads.net",
+}
+
+AD_PLATFORM_DOMAINS = {
+    "cafe24.com", "modoo.at", "wixsite.com", "wix.com",
+    "wordpress.com", "tistory.com", "blog.me",
+    "shopby.co.kr", "sixshop.com", "imweb.me",
+    "creatorlink.net", "dothome.co.kr",
+}
+
+
+# ═══════════════════════════════════════
+# 회사명 정규화
+# ═══════════════════════════════════════
+
+_COMPANY_SUFFIXES = re.compile(
+    r"\s*\(?\s*(?:주\)|주식회사|㈜|\(주\)|\bInc\.?\b|\bCo\.,?\s*Ltd\.?\b|\bCorp\.?\b)\s*",
+    re.IGNORECASE,
+)
+_WHITESPACE = re.compile(r"\s+")
+
+
+def normalize_company_name(name: str) -> str:
+    n = name.strip()
+    n = _COMPANY_SUFFIXES.sub("", n)
+    n = n.replace("(", "").replace(")", "")
+    n = _WHITESPACE.sub("", n)
+    n = n.lower()
+    return n
+
+
+# ═══════════════════════════════════════
+# Rate-limited HTTP (스레드 안전)
+# ═══════════════════════════════════════
+
+_last_request_time = {}
+_rate_limit_lock = threading.Lock()
+
+
+def _rate_limit(url, min_interval=1.0):
+    parsed = urlparse(url)
+    domain = parsed.netloc
+    with _rate_limit_lock:
+        now = time.time()
+        last = _last_request_time.get(domain, 0)
+        wait = min_interval - (now - last)
+        if wait > 0:
+            _last_request_time[domain] = now + wait
+        else:
+            _last_request_time[domain] = now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _fetch_page(url, timeout=8, max_retries=2, min_interval=1.0, return_final_url=False):
+    _rate_limit(url, min_interval)
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+            if resp.status_code != 200:
+                logger.debug(f"HTTP {resp.status_code}: {url}")
+                return (None, url) if return_final_url else None
+            if return_final_url:
+                return resp.text, resp.url
+            return resp.text
+        except (requests.RequestException, UnicodeError) as e:
+            if attempt < max_retries:
+                delay = 3 * (attempt + 1)
+                logger.debug(f"재시도 {attempt+1}/{max_retries} ({delay}s 대기): {url} — {e}")
+                time.sleep(delay)
+            else:
+                logger.debug(f"요청 실패: {url} — {e}")
+                return (None, url) if return_final_url else None
+
+
+def _fetch_with_params(url, params, timeout=15, max_retries=2, min_interval=1.0):
+    _rate_limit(url, min_interval)
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout, allow_redirects=True)
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as e:
+            if attempt < max_retries:
+                delay = 3 * (attempt + 1)
+                logger.debug(f"재시도 {attempt+1}/{max_retries} ({delay}s 대기): {url} — {e}")
+                time.sleep(delay)
+            else:
+                logger.warning(f"요청 실패: {url} — {e}")
+                return None
+
 
 # ═══════════════════════════════════════
 # 유틸리티
@@ -90,16 +210,6 @@ def is_valid_email(email):
     if len(local) > 30 and re.match(r"^[a-f0-9]+$", local):
         return False
     return True
-
-
-def _fetch_page(url, timeout=8):
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
-        if resp.status_code != 200:
-            return None
-        return resp.text
-    except (requests.RequestException, UnicodeError):
-        return None
 
 
 def _extract_emails_from_html(html):
@@ -148,15 +258,28 @@ def _find_contact_links(html, base_url):
     return found_urls
 
 
+def _pick_best_email(emails):
+    if not emails:
+        return ""
+    priority = [
+        ["recruit", "hr", "career", "채용", "인사", "hiring"],
+        ["info", "contact", "support", "admin", "inquiry", "문의"],
+        ["biz", "business", "sales", "office"],
+    ]
+    for tier in priority:
+        for prefix in tier:
+            for e in emails:
+                if e.startswith(prefix):
+                    return e
+    return sorted(emails)[0]
+
+
 # ═══════════════════════════════════════
 # CSV 기반 중복 체크 (Git 공유용)
 # ═══════════════════════════════════════
 
 def load_history_from_csvs():
-    """output/ 폴더의 기존 CSV에서 수집 이력 로드.
-    Returns: (seen_companies: dict[name -> date_str], seen_posting_ids: set)
-    """
-    seen_companies = {}   # company_name -> 가장 최근 수집일 (파일명 기반)
+    seen_companies = {}   # normalized_name -> date_str
     seen_posting_ids = set()
 
     if not os.path.exists(OUTPUT_DIR):
@@ -166,7 +289,6 @@ def load_history_from_csvs():
         if not fname.endswith(".csv"):
             continue
 
-        # 파일명에서 날짜 추출: recruit_20260430_1320.csv → 2026-04-30
         date_str = ""
         match = re.search(r"(\d{8})_\d{4}", fname)
         if match:
@@ -180,7 +302,8 @@ def load_history_from_csvs():
                 for row in reader:
                     name = row.get("기업명", "").strip()
                     if name:
-                        seen_companies[name] = date_str
+                        normalized = normalize_company_name(name)
+                        seen_companies[normalized] = date_str
         except (csv.Error, KeyError, UnicodeDecodeError):
             continue
 
@@ -188,10 +311,12 @@ def load_history_from_csvs():
 
 
 def load_emails_from_csvs():
-    """output/ 폴더의 기존 CSV에서 이메일 → 회사명 매핑 로드 (중복 감지용)"""
-    email_map = {}  # email -> company_name
+    email_map = {}    # email -> company_name
+    domain_map = {}   # email_domain -> company_name
+
     if not os.path.exists(OUTPUT_DIR):
-        return email_map
+        return email_map, domain_map
+
     for fname in sorted(os.listdir(OUTPUT_DIR)):
         if not fname.endswith(".csv"):
             continue
@@ -204,14 +329,17 @@ def load_emails_from_csvs():
                     name = row.get("기업명", "").strip()
                     if email and name:
                         email_map[email] = name
+                        domain = email.split("@")[1]
+                        domain_map[domain] = name
         except (csv.Error, KeyError, UnicodeDecodeError):
             continue
-    return email_map
+
+    return email_map, domain_map
 
 
 def is_company_in_cooldown_csv(seen_companies, company_name):
-    """CSV 이력 기반 회사 쿨다운 체크"""
-    date_str = seen_companies.get(company_name)
+    normalized = normalize_company_name(company_name)
+    date_str = seen_companies.get(normalized)
     if not date_str:
         return False
     try:
@@ -229,7 +357,6 @@ def init_db():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
 
-    # 공고 테이블 (공고 ID 기준 중복 체크)
     c.execute("""
         CREATE TABLE IF NOT EXISTS postings (
             posting_id TEXT PRIMARY KEY,
@@ -240,16 +367,27 @@ def init_db():
         )
     """)
 
-    # 회사 테이블 (회사별 쿨다운 관리 + 정보 저장)
     c.execute("""
         CREATE TABLE IF NOT EXISTS companies (
             company_name TEXT PRIMARY KEY,
+            normalized_name TEXT,
             ceo_name TEXT,
             keywords TEXT,
             email TEXT,
             website TEXT,
             last_csv_at TEXT
         )
+    """)
+
+    # 기존 DB에 normalized_name 컬럼 없으면 추가
+    try:
+        c.execute("SELECT normalized_name FROM companies LIMIT 1")
+    except sqlite3.OperationalError:
+        c.execute("ALTER TABLE companies ADD COLUMN normalized_name TEXT")
+
+    c.execute("""
+        CREATE INDEX IF NOT EXISTS idx_normalized_name
+        ON companies(normalized_name)
     """)
 
     conn.commit()
@@ -272,11 +410,15 @@ def save_posting(conn, posting_id, source, company_name, keyword):
 
 
 def is_company_in_cooldown(conn, company_name):
+    normalized = normalize_company_name(company_name)
     c = conn.cursor()
-    c.execute("SELECT last_csv_at FROM companies WHERE company_name = ?", (company_name,))
+    c.execute("SELECT last_csv_at FROM companies WHERE normalized_name = ?", (normalized,))
     row = c.fetchone()
     if not row or not row[0]:
-        return False
+        c.execute("SELECT last_csv_at FROM companies WHERE company_name = ?", (company_name,))
+        row = c.fetchone()
+        if not row or not row[0]:
+            return False
     try:
         last_at = datetime.fromisoformat(row[0])
         return (datetime.now() - last_at).days < COMPANY_COOLDOWN_DAYS
@@ -287,32 +429,31 @@ def is_company_in_cooldown(conn, company_name):
 def save_company(conn, company, included_in_csv=False):
     c = conn.cursor()
     last_csv_at = datetime.now().isoformat() if included_in_csv else None
+    normalized = normalize_company_name(company["company_name"])
 
-    # 기존 데이터 확인
-    c.execute("SELECT last_csv_at FROM companies WHERE company_name = ?", (company["company_name"],))
+    c.execute("SELECT last_csv_at FROM companies WHERE normalized_name = ?", (normalized,))
     existing = c.fetchone()
 
     if existing and not included_in_csv:
-        # CSV에 안 넣었으면 last_csv_at 업데이트 안 함
         c.execute("""
             INSERT OR REPLACE INTO companies
-            (company_name, ceo_name, keywords, email, website, last_csv_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (company_name, normalized_name, ceo_name, keywords, email, website, last_csv_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
-            company["company_name"],
+            company["company_name"], normalized,
             company.get("ceo_name", ""),
             company.get("keywords", ""),
             company.get("email", ""),
             company.get("website", ""),
-            existing[0],  # 기존 last_csv_at 유지
+            existing[0],
         ))
     else:
         c.execute("""
             INSERT OR REPLACE INTO companies
-            (company_name, ceo_name, keywords, email, website, last_csv_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (company_name, normalized_name, ceo_name, keywords, email, website, last_csv_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (
-            company["company_name"],
+            company["company_name"], normalized,
             company.get("ceo_name", ""),
             company.get("keywords", ""),
             company.get("email", ""),
@@ -343,19 +484,10 @@ def search_saramin(keyword, page=1):
         "searchPeriod": "7",
     }
 
-    # 최대 2회 재시도 (사람인 일시 차단 대응)
-    resp = None
-    for attempt in range(3):
-        try:
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
-            resp.raise_for_status()
-            break
-        except requests.RequestException as e:
-            if attempt < 2:
-                time.sleep(3 * (attempt + 1))
-            else:
-                print(f"  [오류] 사람인 '{keyword}' 검색 실패: {e}")
-                return []
+    resp = _fetch_with_params(url, params, timeout=15, min_interval=2.0)
+    if not resp:
+        logger.warning(f"사람인 '{keyword}' 검색 실패")
+        return []
 
     soup = BeautifulSoup(resp.text, "lxml")
     results = []
@@ -375,14 +507,12 @@ def search_saramin(keyword, page=1):
         title_tag = item.select_one(".job_tit a, .recruit_title a, .notification_info a")
         job_title = title_tag.get_text(strip=True) if title_tag else ""
 
-        # 공고 ID 추출 (URL에서)
         posting_id = ""
         if title_tag and title_tag.get("href"):
             match = re.search(r"rec_idx=(\d+)", title_tag["href"])
             if match:
                 posting_id = f"saramin_{match.group(1)}"
 
-        # 회사 상세 링크
         corp_link = ""
         link_tag = corp_tag if corp_tag.name == "a" else corp_tag.find("a")
         if link_tag and link_tag.get("href"):
@@ -407,13 +537,11 @@ def get_company_info_from_saramin(corp_link):
     if not corp_link:
         return info
 
-    try:
-        resp = requests.get(corp_link, headers=HEADERS, timeout=10)
-        resp.raise_for_status()
-    except requests.RequestException:
+    html = _fetch_page(corp_link, timeout=10)
+    if not html:
         return info
 
-    soup = BeautifulSoup(resp.text, "lxml")
+    soup = BeautifulSoup(html, "lxml")
 
     for dt in soup.select("dt"):
         text = dt.get_text(strip=True)
@@ -472,17 +600,14 @@ def search_jobkorea(keyword, page=1):
         "Page_No": page,
     }
 
-    try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
-        resp.raise_for_status()
-    except requests.RequestException as e:
-        print(f"  [오류] 잡코리아 '{keyword}' 검색 실패: {e}")
+    resp = _fetch_with_params(url, params, timeout=15, min_interval=2.0)
+    if not resp:
+        logger.warning(f"잡코리아 '{keyword}' 검색 실패")
         return []
 
     soup = BeautifulSoup(resp.text, "lxml")
     results = []
 
-    # 공고 링크에서 ID, 제목, 회사명 추출
     links = soup.select("a[href*='/Recruit/GI_Read/']")
     seen_ids = set()
 
@@ -499,7 +624,6 @@ def search_jobkorea(keyword, page=1):
         if not text:
             continue
 
-        # 같은 공고 ID를 가진 다른 링크에서 회사명/제목 찾기
         parent = a.parent
         while parent and parent.name != "body":
             sibling_links = parent.select(f"a[href*='/GI_Read/{gid}']")
@@ -515,7 +639,7 @@ def search_jobkorea(keyword, page=1):
                         "company_name": company_name,
                         "job_title": job_title,
                         "keyword": keyword,
-                        "corp_link": "",  # 잡코리아는 사람인으로 기업 정보 대체
+                        "corp_link": "",
                     })
                 break
             parent = parent.parent
@@ -523,191 +647,11 @@ def search_jobkorea(keyword, page=1):
     return results
 
 
-def search_google_for_website(company_name):
-    """구글 검색으로 회사 공식 홈페이지 찾기"""
-    query = f"{company_name} 공식 홈페이지"
-    url = "https://www.google.com/search"
-    params = {"q": query, "hl": "ko", "num": 5}
-
-    try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
-        resp.raise_for_status()
-    except requests.RequestException:
-        return ""
-
-    soup = BeautifulSoup(resp.text, "lxml")
-
-    # 구글 검색 결과에서 링크 추출
-    skip_domains = {
-        "google.com", "google.co.kr", "youtube.com",
-        "saramin.co.kr", "jobkorea.co.kr", "wanted.co.kr",
-        "incruit.com", "alba.co.kr", "catch.co.kr",
-        "naver.com", "daum.net", "kakao.com",
-        "facebook.com", "instagram.com", "twitter.com", "x.com",
-        "linkedin.com", "blog.naver.com", "tistory.com",
-        "wikipedia.org", "namu.wiki", "namuwiki.kr",
-        "jobplanet.co.kr", "glassdoor.com",
-        "thevc.kr", "rocketpunch.com",
-        # 정보/구인/기업DB 사이트 (엉뚱한 매칭 방지)
-        "albamon.com", "nicebizinfo.com", "moneypin.biz", "bizno.net",
-        "career.rememberapp.co.kr", "blog.kakaocdn.net",
-        "allthatcompany.com", "hiseoul.sba.kr", "teamblind.com",
-        "demoday.co.kr", "comp.wisereport.co.kr",
-        "greetinghr.com", "ninehire.site",
-        "tiktok.com", "threads.net",
-    }
-
-    for a in soup.select("a[href]"):
-        href = a.get("href", "")
-        # 구글 리다이렉트 URL 파싱
-        if href.startswith("/url?"):
-            match = re.search(r"q=(https?://[^&]+)", href)
-            if match:
-                href = match.group(1)
-        if not href.startswith("http"):
-            continue
-
-        parsed = urlparse(href)
-        domain = parsed.netloc.lower().replace("www.", "")
-
-        if any(skip in domain for skip in skip_domains):
-            continue
-
-        # 회사 공식 사이트일 가능성이 높은 URL 반환
-        return f"{parsed.scheme}://{parsed.netloc}"
-
-    return ""
-
-
-def search_naver_for_website(company_name):
-    """네이버 검색으로 회사 공식 홈페이지 찾기 (구글 실패 시 폴백)"""
-    query = f"{company_name} 공식 홈페이지"
-    url = "https://search.naver.com/search.naver"
-    params = {"query": query}
-
-    try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=10)
-        resp.raise_for_status()
-    except requests.RequestException:
-        return ""
-
-    soup = BeautifulSoup(resp.text, "lxml")
-
-    skip_domains = {
-        "naver.com", "naver.me", "navercorp.com",
-        "daum.net", "kakao.com", "google.com",
-        "youtube.com", "facebook.com", "instagram.com",
-        "twitter.com", "x.com", "linkedin.com", "tistory.com",
-        "wikipedia.org", "namu.wiki",
-        "saramin.co.kr", "jobkorea.co.kr", "wanted.co.kr",
-        "jobplanet.co.kr", "glassdoor.com",
-        "thevc.kr", "rocketpunch.com",
-        "albamon.com", "nicebizinfo.com", "moneypin.biz", "bizno.net",
-        "career.rememberapp.co.kr", "blog.kakaocdn.net",
-        "allthatcompany.com", "hiseoul.sba.kr", "teamblind.com",
-        "demoday.co.kr", "comp.wisereport.co.kr",
-        "greetinghr.com", "ninehire.site",
-        "tiktok.com", "threads.net",
-    }
-
-    for a in soup.select("a[href]"):
-        href = a.get("href", "")
-        if not href.startswith("http"):
-            continue
-        parsed = urlparse(href)
-        domain = parsed.netloc.lower().replace("www.", "")
-        if any(skip in domain for skip in skip_domains):
-            continue
-        return f"{parsed.scheme}://{parsed.netloc}"
-
-    return ""
-
-
-def find_company_website(company_name):
-    """구글 → 네이버 순서로 회사 공식 홈페이지 검색"""
-    website = search_google_for_website(company_name)
-    if website:
-        return website
-    time.sleep(1)
-    return search_naver_for_website(company_name)
-
-
-def get_ceo_from_website(html):
-    """홈페이지 HTML에서 대표자명 추출 시도"""
-    if not html:
-        return ""
-
-    # 쓰레기 단어 필터 (대표 뒤에 올 수 없는 단어들)
-    garbage_words = {
-        "이사", "전화", "번호", "인사", "인사말", "브랜드", "서비스",
-        "기업", "회사", "사이트", "홈페이지", "이미지", "카테고리",
-        "아르바이", "스타트업", "솔루션", "미디어", "인터뷰",
-        "제품", "상품", "매장", "지점", "사업", "프로젝트",
-        "선임", "주관", "계약", "화면", "원장", "커피",
-        "차량", "후보", "연구", "제약", "강소", "자명",
-        "전화번호", "이미지설", "미디어사", "커피전시", "에게바란",
-        "브랜드입", "서비스입", "주관계약", "제약사로", "차량선택",
-        "전력회사", "이미지주", "어린이수", "아르바이트",
-        "님까지", "에게", "하는", "적이다", "적인", "신간",
-        "번호를", "성함", "회의", "봉새롬",
-    }
-
-    # "대표이사 : 홍길동" 또는 "대표자 : 홍길동" 같은 정형화된 패턴
-    # 반드시 콜론/구분자가 있어야 매칭 (느슨한 매칭 방지)
-    patterns = [
-        r"대표(?:이사|자)\s*[:：]\s*([가-힣]{2,4})",
-        r"CEO\s*[:：]\s*([가-힣]{2,4})",
-        r"대표(?:이사|자)\s*</(?:dt|th|td|span|div|strong)>\s*<(?:dd|td|span|div)[^>]*>\s*([가-힣]{2,4})",
-    ]
-    for pat in patterns:
-        match = re.search(pat, html)
-        if match:
-            name = match.group(1).strip()
-            if name not in garbage_words and len(name) >= 2:
-                return name
-    return ""
-
-
-def get_company_info_by_search(company_name):
-    """구글/네이버 검색으로 회사 홈페이지를 찾고 대표자명 추출"""
-    info = {"ceo_name": "", "website": ""}
-
-    website = find_company_website(company_name)
-    if not website:
-        return info
-
-    info["website"] = website
-
-    # 홈페이지에서 대표자명 추출 시도
-    html = _fetch_page(website)
-    if html:
-        info["ceo_name"] = get_ceo_from_website(html)
-
-        # 메인에 없으면 회사소개 페이지에서 시도
-        if not info["ceo_name"]:
-            for path in ["/about", "/about-us", "/company", "/회사소개", "/company/about"]:
-                about_html = _fetch_page(website.rstrip("/") + path)
-                if about_html:
-                    ceo = get_ceo_from_website(about_html)
-                    if ceo:
-                        info["ceo_name"] = ceo
-                        break
-                    time.sleep(0.3)
-
-    return info
-
-
-def get_company_info_from_jobkorea(company_name):
-    """구글/네이버 검색으로 회사 정보 수집"""
-    return get_company_info_by_search(company_name)
-
-
 # ═══════════════════════════════════════
 # 원티드 검색
 # ═══════════════════════════════════════
 
 def search_wanted(keyword, page=1):
-    """원티드 API를 사용하여 채용공고 검색"""
     url = "https://www.wanted.co.kr/api/v4/jobs"
     limit = 20
     offset = (page - 1) * limit
@@ -721,12 +665,15 @@ def search_wanted(keyword, page=1):
         "years": -1,
     }
 
+    resp = _fetch_with_params(url, params, timeout=15, min_interval=2.0)
+    if not resp:
+        logger.warning(f"원티드 '{keyword}' 검색 실패")
+        return []
+
     try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
-        resp.raise_for_status()
         data = resp.json()
-    except (requests.RequestException, ValueError) as e:
-        print(f"  [오류] 원티드 '{keyword}' 검색 실패: {e}")
+    except ValueError:
+        logger.warning(f"원티드 '{keyword}' JSON 파싱 실패")
         return []
 
     results = []
@@ -745,19 +692,156 @@ def search_wanted(keyword, page=1):
             "company_name": company_name,
             "job_title": position,
             "keyword": keyword,
-            "corp_link": "",  # 원티드는 사람인으로 기업 정보 대체
+            "corp_link": "",
         })
 
     return results
 
 
-def get_company_info_from_wanted(company_name):
-    """구글/네이버 검색으로 회사 정보 수집"""
-    return get_company_info_by_search(company_name)
+# ═══════════════════════════════════════
+# 구글/네이버 검색으로 홈페이지 찾기
+# ═══════════════════════════════════════
+
+def _is_plausible_website(company_name, domain):
+    name_lower = company_name.lower()
+    domain_lower = domain.lower().replace("www.", "")
+    domain_base = domain_lower.split(".")[0]
+
+    eng_parts = re.findall(r"[a-z]+", name_lower)
+    for part in eng_parts:
+        if len(part) >= 3 and part in domain_base:
+            return True
+
+    if len(domain_base) <= 2:
+        return True
+
+    if domain_lower in AD_PLATFORM_DOMAINS:
+        return False
+
+    return True
+
+
+def _extract_website_from_search_results(soup, company_name):
+    candidates = []
+
+    for a in soup.select("a[href]"):
+        href = a.get("href", "")
+        if href.startswith("/url?"):
+            match = re.search(r"q=(https?://[^&]+)", href)
+            if match:
+                href = match.group(1)
+        if not href.startswith("http"):
+            continue
+
+        parsed = urlparse(href)
+        domain = parsed.netloc.lower().replace("www.", "")
+
+        if any(skip in domain for skip in SKIP_DOMAINS):
+            continue
+
+        candidates.append((f"{parsed.scheme}://{parsed.netloc}", domain))
+
+    for url, domain in candidates:
+        if _is_plausible_website(company_name, domain):
+            return url
+
+    if candidates:
+        url, domain = candidates[0]
+        logger.info(f"  회사명-도메인 유사도 미확인: '{company_name}' -> {domain}")
+        return url
+
+    return ""
+
+
+def search_google_for_website(company_name):
+    query = f"{company_name} 공식 홈페이지"
+    url = "https://www.google.com/search"
+    params = {"q": query, "hl": "ko", "num": 5}
+
+    resp = _fetch_with_params(url, params, timeout=10, min_interval=3.0)
+    if not resp:
+        return ""
+
+    soup = BeautifulSoup(resp.text, "lxml")
+    return _extract_website_from_search_results(soup, company_name)
+
+
+def search_naver_for_website(company_name):
+    query = f"{company_name} 공식 홈페이지"
+    url = "https://search.naver.com/search.naver"
+    params = {"query": query}
+
+    resp = _fetch_with_params(url, params, timeout=10, min_interval=2.0)
+    if not resp:
+        return ""
+
+    soup = BeautifulSoup(resp.text, "lxml")
+    return _extract_website_from_search_results(soup, company_name)
+
+
+def find_company_website(company_name):
+    website = search_google_for_website(company_name)
+    if website:
+        return website
+    time.sleep(1)
+    return search_naver_for_website(company_name)
+
+
+def get_ceo_from_website(html):
+    if not html:
+        return ""
+
+    garbage_words = {
+        "이사", "전화", "번호", "인사", "인사말", "브랜드", "서비스",
+        "기업", "회사", "사이트", "홈페이지", "이미지", "카테고리",
+        "아르바이", "스타트업", "솔루션", "미디어", "인터뷰",
+        "제품", "상품", "매장", "지점", "사업", "프로젝트",
+        "선임", "주관", "계약", "화면", "원장", "커피",
+        "차량", "후보", "연구", "제약", "강소", "자명",
+        "전화번호", "아르바이트", "봉새롬",
+    }
+
+    patterns = [
+        r"대표(?:이사|자)\s*[:：]\s*([가-힣]{2,4})",
+        r"CEO\s*[:：]\s*([가-힣]{2,4})",
+        r"대표(?:이사|자)\s*</(?:dt|th|td|span|div|strong)>\s*<(?:dd|td|span|div)[^>]*>\s*([가-힣]{2,4})",
+    ]
+    for pat in patterns:
+        match = re.search(pat, html)
+        if match:
+            name = match.group(1).strip()
+            if name not in garbage_words and len(name) >= 2:
+                return name
+    return ""
+
+
+def get_company_info_by_search(company_name):
+    info = {"ceo_name": "", "website": ""}
+
+    website = find_company_website(company_name)
+    if not website:
+        return info
+
+    info["website"] = website
+
+    html = _fetch_page(website)
+    if html:
+        info["ceo_name"] = get_ceo_from_website(html)
+
+        if not info["ceo_name"]:
+            for path in ["/about", "/about-us", "/company", "/회사소개", "/company/about"]:
+                about_html = _fetch_page(website.rstrip("/") + path)
+                if about_html:
+                    ceo = get_ceo_from_website(about_html)
+                    if ceo:
+                        info["ceo_name"] = ceo
+                        break
+
+    return info
 
 
 # ═══════════════════════════════════════
-# 이메일 수집
+# 이메일 수집 (리다이렉트 추적)
 # ═══════════════════════════════════════
 
 def scrape_email_from_website(url):
@@ -766,10 +850,23 @@ def scrape_email_from_website(url):
 
     parsed = urlparse(url)
     base_url = f"{parsed.scheme}://{parsed.netloc}"
+
+    # 리다이렉트 감지
+    result = _fetch_page(base_url, return_final_url=True)
+    if result[0] is None:
+        main_html = None
+        actual_base = base_url
+    else:
+        main_html = result[0]
+        final_url = result[1]
+        actual_parsed = urlparse(final_url)
+        actual_base = f"{actual_parsed.scheme}://{actual_parsed.netloc}"
+        if actual_base != base_url:
+            logger.info(f"  리다이렉트 감지: {base_url} -> {actual_base}")
+
     all_emails = set()
     visited = set()
 
-    # 1차: 고정 경로 탐색
     paths_to_check = [
         "",
         "/contact", "/contact-us", "/contact_us",
@@ -784,13 +881,18 @@ def scrape_email_from_website(url):
         "/footer",
     ]
 
+    # 1차: 고정 경로 탐색
     for path in paths_to_check:
-        check_url = base_url + path
+        check_url = actual_base + path
         if check_url in visited:
             continue
         visited.add(check_url)
 
-        html = _fetch_page(check_url)
+        if path == "" and main_html:
+            html = main_html
+        else:
+            html = _fetch_page(check_url)
+
         if not html:
             continue
 
@@ -799,16 +901,16 @@ def scrape_email_from_website(url):
 
         if all_emails:
             break
-        time.sleep(0.3)
 
     # 2차: 메인 페이지 내부 링크 탐색
     if not all_emails:
-        main_html = _fetch_page(base_url)
+        if not main_html:
+            main_html = _fetch_page(actual_base)
         if main_html:
             all_emails.update(_extract_emails_from_html(main_html))
 
             if not all_emails:
-                contact_links = _find_contact_links(main_html, base_url)
+                contact_links = _find_contact_links(main_html, actual_base)
                 for link in list(contact_links)[:5]:
                     if link in visited:
                         continue
@@ -819,11 +921,11 @@ def scrape_email_from_website(url):
                         all_emails.update(emails)
                         if all_emails:
                             break
-                    time.sleep(0.3)
 
     # 3차: footer 영역
     if not all_emails:
-        main_html = _fetch_page(base_url)
+        if not main_html:
+            main_html = _fetch_page(actual_base)
         if main_html:
             soup = BeautifulSoup(main_html, "lxml")
             footer = soup.find("footer") or soup.select_one("[class*='footer']")
@@ -832,46 +934,26 @@ def scrape_email_from_website(url):
                     if is_valid_email(email):
                         all_emails.add(email.lower())
 
-    # 우선순위 정렬
-    if all_emails:
-        priority = [
-            ["recruit", "hr", "career", "채용", "인사", "hiring"],
-            ["info", "contact", "support", "admin", "inquiry", "문의"],
-            ["biz", "business", "sales", "office"],
-        ]
-        for tier in priority:
-            for prefix in tier:
-                for e in all_emails:
-                    if e.startswith(prefix):
-                        return e
-        return sorted(all_emails)[0]
-
-    return ""
+    return _pick_best_email(all_emails)
 
 
 # ═══════════════════════════════════════
 # 메인
 # ═══════════════════════════════════════
 
-TARGET_EMAILS = 50  # 이메일 수집 목표 건수
-MAX_PAGES = 10      # 키워드당 최대 검색 페이지
+TARGET_EMAILS = 50
+MAX_PAGES = 10
 
 
 def collect_candidates(conn, seen_companies):
-    """사람인 + 잡코리아에서 신규 회사 후보를 페이지네이션으로 수집.
-    Generator로 한 회사씩 yield.
-    """
-    seen_names = set()  # 이번 실행에서 이미 yield한 회사명
+    seen_names = set()  # 정규화된 이름 기준
 
     for page in range(1, MAX_PAGES + 1):
         has_results = False
 
         for site_name, search_fn in [("사람인", search_saramin), ("잡코리아", search_jobkorea), ("원티드", search_wanted)]:
             for kw in KEYWORDS:
-                if page == 1:
-                    print(f"    [{site_name}] '{kw}' p{page}...", end=" ", flush=True)
-                else:
-                    print(f"    [{site_name}] '{kw}' p{page}...", end=" ", flush=True)
+                print(f"    [{site_name}] '{kw}' p{page}...", end=" ", flush=True)
 
                 results = search_fn(kw, page=page)
                 new_count = 0
@@ -879,27 +961,24 @@ def collect_candidates(conn, seen_companies):
                 for r in results:
                     pid = r["posting_id"]
 
-                    # 공고 ID 중복 체크 (로컬 DB)
                     if pid and is_posting_seen(conn, pid):
                         continue
 
-                    # 공고 저장 (로컬 DB)
                     if pid:
                         save_posting(conn, pid, r["source"], r["company_name"], kw)
 
                     name = r["company_name"]
+                    normalized = normalize_company_name(name)
 
-                    # 이미 이번 실행에서 처리한 회사
-                    if name in seen_names:
+                    if normalized in seen_names:
                         continue
 
-                    # 회사 쿨다운 체크
                     if is_company_in_cooldown_csv(seen_companies, name):
                         continue
                     if is_company_in_cooldown(conn, name):
                         continue
 
-                    seen_names.add(name)
+                    seen_names.add(normalized)
                     new_count += 1
                     has_results = True
 
@@ -923,16 +1002,17 @@ def collect_candidates(conn, seen_companies):
 
 
 def process_company(data):
-    """회사 정보 수집 + 이메일 수집을 한 번에 처리"""
     name = data["company_name"]
+    already_searched_google = False
 
-    # 회사 정보 수집: 사람인 corp_link가 있으면 먼저 시도
     info = {"ceo_name": "", "website": ""}
     if data["corp_link"]:
         info = get_company_info_from_saramin(data["corp_link"])
+    else:
+        info = get_company_info_by_search(name)
+        already_searched_google = True
 
-    # 사람인에서 website 못 찾았으면 구글/네이버 검색으로 폴백
-    if not info["website"]:
+    if not info["website"] and not already_searched_google:
         search_info = get_company_info_by_search(name)
         if search_info["website"]:
             info["website"] = search_info["website"]
@@ -942,18 +1022,30 @@ def process_company(data):
     data["ceo_name"] = info["ceo_name"]
     data["website"] = info["website"]
 
-    # 이메일 수집
     if data["website"]:
         data["email"] = scrape_email_from_website(data["website"])
 
     return data
 
 
+def setup_logging(verbose=False):
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="채용 공고 회사 이메일 수집기")
     parser.add_argument("-n", type=int, default=TARGET_EMAILS,
                         help=f"수집 목표 건수 (기본값: {TARGET_EMAILS})")
+    parser.add_argument("--verbose", "-v", action="store_true",
+                        help="디버그 로그 출력")
     args = parser.parse_args()
+
+    setup_logging(verbose=args.verbose)
     target_emails = args.n
 
     print("=" * 60)
@@ -966,20 +1058,20 @@ def main():
     conn = init_db()
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    # CSV 이력 로드
     print("\n기존 CSV 이력 로드 중...", end=" ", flush=True)
     seen_companies, _ = load_history_from_csvs()
-    seen_emails = load_emails_from_csvs()
+    seen_emails, seen_domains = load_emails_from_csvs()
     print(f"{len(seen_companies)}개 회사, {len(seen_emails)}개 이메일 이력 발견")
 
-    # ── 수집 시작 ──
     print(f"\n[수집 중] 이메일 {target_emails}건 목표로 진행합니다...")
     print("  공고 검색:")
 
     results_with_email = []
     results_no_email = []
     total_processed = 0
-    email_usage = dict(seen_emails)  # 기존 CSV 이력의 이메일도 포함 (중복 감지용)
+    email_usage = dict(seen_emails)
+    domain_usage = dict(seen_domains)
+    website_usage = {}  # website_domain -> count (오매칭 방지)
 
     for candidate in collect_candidates(conn, seen_companies):
         total_processed += 1
@@ -994,25 +1086,70 @@ def main():
 
         if data["email"]:
             email = data["email"].lower()
-            # 이메일 중복 감지: 서로 다른 기업인데 같은 이메일이면 스킵
+            email_domain = email.split("@")[1]
+
+            # (A) 이메일 완전 일치 중복
             if email in email_usage:
                 prev_company = email_usage[email]
-                print(f"대표: {ceo_status}, 이메일: {email} ✗ 중복 ('{prev_company}'과 동일 이메일, 스킵)")
+                print(f"대표: {ceo_status}, 이메일: {email} X 중복 ('{prev_company}'과 동일)")
                 results_no_email.append(data)
+            # (B) 이메일 도메인 중복 (무료 이메일은 제외)
+            elif email_domain not in FREE_EMAIL_DOMAINS and email_domain in domain_usage:
+                prev = domain_usage[email_domain]
+                prev_normalized = normalize_company_name(prev)
+                curr_normalized = normalize_company_name(name)
+                if prev_normalized != curr_normalized:
+                    email_usage[email] = name
+                    domain_usage[email_domain] = name
+                    results_with_email.append(data)
+                    print(f"대표: {ceo_status}, 이메일: {data['email']} O ({len(results_with_email)}/{target_emails})")
+                else:
+                    print(f"대표: {ceo_status}, 이메일 도메인 중복 (@{email_domain}, '{prev}'), 스킵")
+                    results_no_email.append(data)
+            # (C) 같은 웹사이트에서 3개 이상 → 구글 오매칭 의심
+            elif data["website"]:
+                ws_domain = urlparse(data["website"]).netloc.lower().replace("www.", "")
+                ws_count = website_usage.get(ws_domain, 0)
+                if ws_count >= 3:
+                    print(f"대표: {ceo_status}, 이메일: {email} X 같은 사이트({ws_domain})에서 {ws_count}건 이미 수집, 오매칭 의심")
+                    results_no_email.append(data)
+                else:
+                    website_usage[ws_domain] = ws_count + 1
+                    email_usage[email] = name
+                    if email_domain not in FREE_EMAIL_DOMAINS:
+                        domain_usage[email_domain] = name
+                    results_with_email.append(data)
+                    print(f"대표: {ceo_status}, 이메일: {data['email']} O ({len(results_with_email)}/{target_emails})")
             else:
                 email_usage[email] = name
+                if email_domain not in FREE_EMAIL_DOMAINS:
+                    domain_usage[email_domain] = name
                 results_with_email.append(data)
-                print(f"대표: {ceo_status}, 이메일: {data['email']} ✓ ({len(results_with_email)}/{target_emails})")
+                print(f"대표: {ceo_status}, 이메일: {data['email']} O ({len(results_with_email)}/{target_emails})")
         else:
             results_no_email.append(data)
             print(f"대표: {ceo_status}, 사이트: {site_status}, 이메일: -")
 
-        # 목표 달성 체크
         if len(results_with_email) >= target_emails:
             print(f"\n  목표 {target_emails}건 달성!")
             break
 
         time.sleep(0.5)
+
+    # ── 배치 내 이메일 중복 제거 ──
+    seen_in_batch = {}
+    deduped_results = []
+    for data in results_with_email:
+        email = data["email"].lower()
+        if email in seen_in_batch:
+            print(f"  [중복 제거] '{data['company_name']}' 이메일 {email} -> '{seen_in_batch[email]}'과 중복")
+            results_no_email.append(data)
+        else:
+            seen_in_batch[email] = data["company_name"]
+            deduped_results.append(data)
+    if len(results_with_email) != len(deduped_results):
+        print(f"  -> 중복 제거: {len(results_with_email)}건 -> {len(deduped_results)}건")
+    results_with_email = deduped_results
 
     # ── 결과 저장 ──
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
@@ -1034,7 +1171,6 @@ def main():
                 data.get("source", ""),
             ])
 
-    # 이메일 없는 회사도 DB에 기록 (다음 실행 시 참고)
     for data in results_no_email:
         save_company(conn, data, included_in_csv=False)
 
@@ -1047,7 +1183,7 @@ def main():
     print(f" 탐색한 회사: {total_processed}개")
     print(f" 이메일 수집: {email_count}건 (CSV에 저장됨)")
     if email_count < target_emails:
-        print(f" ⚠ 목표 {target_emails}건 미달 — 신규 공고가 부족합니다")
+        print(f" 목표 {target_emails}건 미달 - 신규 공고가 부족합니다")
     print(f" 대표자명 수집: {with_ceo}건")
     print(f" 저장 위치: {csv_path}")
     print("=" * 60)
