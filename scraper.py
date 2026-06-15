@@ -21,6 +21,7 @@ import logging
 import threading
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger("scraper")
 
@@ -943,6 +944,7 @@ def scrape_email_from_website(url):
 
 TARGET_EMAILS = 50
 MAX_PAGES = 10
+MAX_WORKERS = 4
 
 
 def collect_candidates(conn, seen_companies):
@@ -1041,6 +1043,8 @@ def main():
     parser = argparse.ArgumentParser(description="채용 공고 회사 이메일 수집기")
     parser.add_argument("-n", type=int, default=TARGET_EMAILS,
                         help=f"수집 목표 건수 (기본값: {TARGET_EMAILS})")
+    parser.add_argument("--workers", type=int, default=MAX_WORKERS,
+                        help=f"병렬 처리 워커 수 (기본값: {MAX_WORKERS})")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="디버그 로그 출력")
     args = parser.parse_args()
@@ -1053,6 +1057,7 @@ def main():
     print(f" 실행 시각: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
     print(f" 목표: 이메일 {target_emails}건 수집")
     print(f" 회사 쿨다운: {COMPANY_COOLDOWN_DAYS}일")
+    print(f" 병렬 워커: {args.workers}개")
     print("=" * 60)
 
     conn = init_db()
@@ -1073,68 +1078,94 @@ def main():
     domain_usage = dict(seen_domains)
     website_usage = {}  # website_domain -> count (오매칭 방지)
 
-    for candidate in collect_candidates(conn, seen_companies):
+    def check_and_register_email(data):
+        nonlocal total_processed
         total_processed += 1
-        name = candidate["company_name"]
-
-        print(f"\n  [{total_processed}] {name}...", end=" ", flush=True)
-
-        data = process_company(candidate)
-
+        name = data["company_name"]
         ceo_status = data["ceo_name"] or "-"
         site_status = "O" if data["website"] else "X"
 
-        if data["email"]:
-            email = data["email"].lower()
-            email_domain = email.split("@")[1]
-
-            # (A) 이메일 완전 일치 중복
-            if email in email_usage:
-                prev_company = email_usage[email]
-                print(f"대표: {ceo_status}, 이메일: {email} X 중복 ('{prev_company}'과 동일)")
-                results_no_email.append(data)
-            # (B) 이메일 도메인 중복 (무료 이메일은 제외)
-            elif email_domain not in FREE_EMAIL_DOMAINS and email_domain in domain_usage:
-                prev = domain_usage[email_domain]
-                prev_normalized = normalize_company_name(prev)
-                curr_normalized = normalize_company_name(name)
-                if prev_normalized != curr_normalized:
-                    email_usage[email] = name
-                    domain_usage[email_domain] = name
-                    results_with_email.append(data)
-                    print(f"대표: {ceo_status}, 이메일: {data['email']} O ({len(results_with_email)}/{target_emails})")
-                else:
-                    print(f"대표: {ceo_status}, 이메일 도메인 중복 (@{email_domain}, '{prev}'), 스킵")
-                    results_no_email.append(data)
-            # (C) 같은 웹사이트에서 3개 이상 → 구글 오매칭 의심
-            elif data["website"]:
-                ws_domain = urlparse(data["website"]).netloc.lower().replace("www.", "")
-                ws_count = website_usage.get(ws_domain, 0)
-                if ws_count >= 3:
-                    print(f"대표: {ceo_status}, 이메일: {email} X 같은 사이트({ws_domain})에서 {ws_count}건 이미 수집, 오매칭 의심")
-                    results_no_email.append(data)
-                else:
-                    website_usage[ws_domain] = ws_count + 1
-                    email_usage[email] = name
-                    if email_domain not in FREE_EMAIL_DOMAINS:
-                        domain_usage[email_domain] = name
-                    results_with_email.append(data)
-                    print(f"대표: {ceo_status}, 이메일: {data['email']} O ({len(results_with_email)}/{target_emails})")
-            else:
-                email_usage[email] = name
-                if email_domain not in FREE_EMAIL_DOMAINS:
-                    domain_usage[email_domain] = name
-                results_with_email.append(data)
-                print(f"대표: {ceo_status}, 이메일: {data['email']} O ({len(results_with_email)}/{target_emails})")
-        else:
+        if not data["email"]:
             results_no_email.append(data)
-            print(f"대표: {ceo_status}, 사이트: {site_status}, 이메일: -")
+            print(f"  [{total_processed}] {name} — 대표: {ceo_status}, 사이트: {site_status}, 이메일: -")
+            return False
+
+        email = data["email"].lower()
+        email_domain = email.split("@")[1]
+
+        if email in email_usage:
+            prev = email_usage[email]
+            print(f"  [{total_processed}] {name} — 이메일: {email} X 중복 ('{prev}'과 동일)")
+            results_no_email.append(data)
+            return False
+
+        if email_domain not in FREE_EMAIL_DOMAINS and email_domain in domain_usage:
+            prev = domain_usage[email_domain]
+            if normalize_company_name(prev) == normalize_company_name(name):
+                print(f"  [{total_processed}] {name} — 이메일 도메인 중복 (@{email_domain}, '{prev}'), 스킵")
+                results_no_email.append(data)
+                return False
+
+        if data["website"]:
+            ws_domain = urlparse(data["website"]).netloc.lower().replace("www.", "")
+            ws_count = website_usage.get(ws_domain, 0)
+            if ws_count >= 3:
+                print(f"  [{total_processed}] {name} — 이메일: {email} X 같은 사이트({ws_domain})에서 {ws_count}건, 오매칭 의심")
+                results_no_email.append(data)
+                return False
+            website_usage[ws_domain] = ws_count + 1
+
+        email_usage[email] = name
+        if email_domain not in FREE_EMAIL_DOMAINS:
+            domain_usage[email_domain] = name
+        results_with_email.append(data)
+        print(f"  [{total_processed}] {name} — 대표: {ceo_status}, 이메일: {email} O ({len(results_with_email)}/{target_emails})")
+        return True
+
+    def process_batch(batch_items):
+        processed = []
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            future_to_candidate = {
+                executor.submit(process_company, c): c for c in batch_items
+            }
+            for future in as_completed(future_to_candidate):
+                candidate = future_to_candidate[future]
+                try:
+                    data = future.result()
+                except Exception as e:
+                    logger.warning(f"'{candidate['company_name']}' 처리 오류: {e}")
+                    data = candidate
+                processed.append(data)
+        return processed
+
+    BATCH_SIZE = args.workers
+    batch = []
+
+    for candidate in collect_candidates(conn, seen_companies):
+        batch.append(candidate)
+
+        if len(batch) < BATCH_SIZE:
+            if len(results_with_email) >= target_emails:
+                break
+            continue
+
+        processed = process_batch(batch)
+        batch = []
+
+        for data in processed:
+            check_and_register_email(data)
+            if len(results_with_email) >= target_emails:
+                break
 
         if len(results_with_email) >= target_emails:
             print(f"\n  목표 {target_emails}건 달성!")
             break
 
-        time.sleep(0.5)
+    # 남은 배치 처리
+    if batch and len(results_with_email) < target_emails:
+        processed = process_batch(batch)
+        for data in processed:
+            check_and_register_email(data)
 
     # ── 배치 내 이메일 중복 제거 ──
     seen_in_batch = {}

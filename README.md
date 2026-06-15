@@ -52,6 +52,9 @@ cd ~/100office_jobPosting_scraper && python3 scraper.py
 # 30건만 수집
 python3 scraper.py -n 30
 
+# 병렬 처리 워커 수 조절 (기본 4, 빠르게 돌리려면 8)
+python3 scraper.py --workers 8
+
 # 문제 추적이 필요할 때 (디버그 로그 ON)
 python3 scraper.py -v
 ```
